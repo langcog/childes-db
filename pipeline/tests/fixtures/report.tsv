@@ -1,0 +1,4 @@
+bank	corpus_path	n_cha	valid	invalid
+childes	Test/Mini	3	1	2
+childes	Test/Clean	5	5	0
+phon	Test/Broken	4	NA	NA
