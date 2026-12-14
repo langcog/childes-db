@@ -40,6 +40,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import sys
 import time
 import warnings
@@ -58,15 +59,50 @@ CHATTER_DEFAULT = os.path.expanduser("~/.local/bin/chatter")
 # validation rules, so any other version must fail loudly, not parse quietly.
 CHATTER_VERSION = "0.3.6"
 
-# Validation errors confined to headers/tiers this pipeline does not read. A
-# file whose errors are ALL in this set is converted with --skip-validation
-# instead of being skipped (issue #70).
+# Validation errors confined to material this pipeline does not read. A file
+# whose errors are ALL in this set is repaired in a temporary copy (the source
+# is never changed) and that copy must then pass chatter's full validation;
+# see repaired_copy (issue #70).
 #   E752        timing bullets without an @Media header (media links unused)
 #   E725-E728   %xmodsyl/%xphosyl/%xphoaln word counts vs %mod/%pho
 #   E735-E741   %xmodsyl/%xphosyl/%xphoaln syllabification/alignment content
-RECOVERABLE_CODES = frozenset(
-    ["E752", "E725", "E726", "E727", "E728", "E735", "E737", "E738", "E740",
-     "E741"])
+MEDIA_CODES = frozenset(["E752"])
+PHON_TIER_CODES = frozenset(
+    ["E725", "E726", "E727", "E728", "E735", "E737", "E738", "E740", "E741"])
+RECOVERABLE_CODES = MEDIA_CODES | PHON_TIER_CODES
+# Phon's derived syllabification/alignment tiers; phonology comes from
+# %pho/%mod, never from these
+UNREAD_TIER_RE = re.compile(r"^%x(modsyl|phosyl|phoaln):")
+
+
+def repaired_copy(path, codes, tmp_dir):
+    """Write to tmp_dir a copy of the CHAT file at path with the unread
+    material behind `codes` repaired, and return the copy's path.
+
+    PHON_TIER_CODES: the %xmodsyl/%xphosyl/%xphoaln tiers are dropped.
+    MEDIA_CODES: an "@Media: <stem>, audio, missing" header is added after
+    the last @ID line. Nothing else is touched.
+    """
+    with open(path, encoding="utf-8", newline="") as f:
+        lines = f.read().splitlines(keepends=True)
+    if codes & PHON_TIER_CODES:
+        kept, dropping = [], False
+        for line in lines:
+            if UNREAD_TIER_RE.match(line):
+                dropping = True
+            elif not (dropping and line.startswith("\t")):  # continuation
+                dropping = False
+                kept.append(line)
+        lines = kept
+    if codes & MEDIA_CODES:
+        last_id = max(i for i, line in enumerate(lines)
+                      if line.startswith("@ID:"))
+        stem = os.path.splitext(os.path.basename(path))[0]
+        lines.insert(last_id + 1, "@Media:\t%s, audio, missing\n" % stem)
+    copy = os.path.join(tmp_dir, os.path.basename(path))
+    with open(copy, "w", encoding="utf-8", newline="") as f:
+        f.writelines(lines)
+    return copy
 
 
 def check_chatter_version(chatter_bin):
@@ -748,13 +784,14 @@ class Processor:
         if res.returncode != 0:
             codes = validation_codes(self.chatter_bin, path)
             if codes and codes <= RECOVERABLE_CODES:
-                res = subprocess.run([self.chatter_bin, "to-json",
-                                      "--skip-validation", path],
-                                     capture_output=True, text=True)
+                with tempfile.TemporaryDirectory() as tmp:
+                    copy = repaired_copy(path, codes, tmp)
+                    res = subprocess.run([self.chatter_bin, "to-json", copy],
+                                         capture_output=True, text=True)
                 if res.returncode == 0:
                     self.stats["recovered_invalid"] += 1
-                    log.info("recovered %s (validation errors %s only)",
-                             path, ",".join(sorted(codes)))
+                    log.info("recovered %s (repaired copy; validation errors "
+                             "were %s only)", path, ",".join(sorted(codes)))
                     return json.loads(res.stdout)
             raise RuntimeError("chatter failed on %s: %s"
                                % (path, res.stderr[:500]))

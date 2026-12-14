@@ -31,8 +31,9 @@ elif args[0] == "validate":
         {"code": c, "severity": "Error"} for c in CODES]}))
     sys.exit(1)
 elif args[0] == "to-json":
-    if "--skip-validation" in args:
-        print(json.dumps({"lines": [], "via": "skip-validation"}))
+    text = open(args[-1], encoding="utf-8").read()
+    if "@Media:" in text and "%%xphosyl" not in text:
+        print(json.dumps({"lines": [], "text": text}))
     else:
         sys.stderr.write("validation errors found")
         sys.exit(1)
@@ -42,8 +43,14 @@ elif args[0] == "to-json":
 BULLET_NO_MEDIA = (
     "@UTF8\n@Begin\n@Languages:\teng\n@Participants:\tCHI Target_Child\n"
     "@ID:\teng|test|CHI|||||Target_Child|||\n"
-    "*CHI:\thello world . \x151000_2000\x15\n@End\n")
+    "*CHI:\thello world . \x151000_2000\x15\n"
+    "%mor:\tintj|hello noun|world .\n@End\n")
 UNCLOSED = BULLET_NO_MEDIA.replace("hello world .", "hello [: world .")
+PHON_TIERS = (
+    "@UTF8\n@Begin\n@ID:\teng|test|CHI|||||Target_Child|||\n"
+    "*CHI:\tdog .\n%pho:\tdɔg\n%mod:\tdɔg\n"
+    "%xmodsyl:\td:Oɔ:Ng:C\n\tcontinued\n%xphosyl:\td:Oɔ:Ng:C\n"
+    "%xphoaln:\td↔d,ɔ↔ɔ,g↔g\n%com:\tkept\n@End\n")
 
 
 class FakeChatterCase(unittest.TestCase):
@@ -68,24 +75,57 @@ class VersionPinTest(FakeChatterCase):
             cp.check_chatter_version(self.fake(version="0.39.0"))
 
 
-class RecoveryTest(FakeChatterCase):
-    def run_chatter(self, codes):
-        proc = cp.Processor(None, chatter_bin=self.fake(codes=codes))
-        return proc, proc.run_chatter("x.cha")
+class RepairedCopyTest(FakeChatterCase):
+    def repair(self, text, codes):
+        src = os.path.join(self.tmp.name, "src.cha")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(text)
+        out = os.path.join(self.tmp.name, "out")
+        os.makedirs(out, exist_ok=True)
+        with open(cp.repaired_copy(src, set(codes), out), encoding="utf-8") as f:
+            return f.read()
 
-    def test_file_with_only_recoverable_codes_is_converted(self):
-        proc, doc = self.run_chatter(["E752"])
-        self.assertEqual(doc["via"], "skip-validation")
+    def test_media_header_is_added_after_last_id_and_nothing_else_changes(self):
+        fixed = self.repair(BULLET_NO_MEDIA, ["E752"])
+        self.assertEqual(
+            fixed, BULLET_NO_MEDIA.replace(
+                "Target_Child|||\n", "Target_Child|||\n@Media:\tsrc, audio, missing\n"))
+
+    def test_only_the_three_unread_phon_tiers_are_dropped(self):
+        fixed = self.repair(PHON_TIERS, ["E726", "E735"])
+        self.assertEqual(
+            fixed, "@UTF8\n@Begin\n@ID:\teng|test|CHI|||||Target_Child|||\n"
+                   "*CHI:\tdog .\n%pho:\tdɔg\n%mod:\tdɔg\n%com:\tkept\n@End\n")
+        self.assertNotIn("@Media", fixed)
+
+
+class RecoveryTest(FakeChatterCase):
+    def run_chatter(self, codes, text=BULLET_NO_MEDIA):
+        src = os.path.join(self.tmp.name, "x.cha")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(text)
+        proc = cp.Processor(None, chatter_bin=self.fake(codes=codes))
+        return proc, src
+
+    def test_file_with_only_recoverable_codes_is_repaired_and_converted(self):
+        proc, src = self.run_chatter(["E752"])
+        self.assertIn("@Media:", proc.run_chatter(src)["text"])
         self.assertEqual(proc.stats["recovered_invalid"], 1)
-        _, doc = self.run_chatter(["E726", "E727", "E728"])
-        self.assertEqual(doc["via"], "skip-validation")
+        with open(src, encoding="utf-8") as f:   # the source is never changed
+            self.assertEqual(f.read(), BULLET_NO_MEDIA)
 
     def test_any_other_code_still_fails(self):
         for codes in (["E316"], ["E752", "E316"], []):
-            proc = cp.Processor(None, chatter_bin=self.fake(codes=codes))
+            proc, src = self.run_chatter(codes)
             with self.assertRaises(RuntimeError):
-                proc.run_chatter("x.cha")
+                proc.run_chatter(src)
             self.assertEqual(proc.stats["recovered_invalid"], 0)
+
+    def test_repair_that_does_not_validate_still_fails(self):
+        # phon codes only: no @Media is added, so the fake still rejects it
+        proc, src = self.run_chatter(["E726"])
+        with self.assertRaises(RuntimeError):
+            proc.run_chatter(src)
 
 
 def real_chatter():
@@ -108,13 +148,16 @@ class RealChatterTest(unittest.TestCase):
             f.write(text)
         return path
 
-    def test_bullets_without_media_header_are_recovered(self):
+    def test_bullets_without_media_header_are_recovered_with_alignments(self):
         path = self.write("bullet.cha", BULLET_NO_MEDIA)
         self.assertEqual(cp.validation_codes(cp.CHATTER_DEFAULT, path), {"E752"})
         proc = cp.Processor(None)
         doc = proc.run_chatter(path)
-        self.assertEqual(sum(l.get("line_type") == "utterance"
-                             for l in doc["lines"]), 1)
+        utts = [l for l in doc["lines"] if l.get("line_type") == "utterance"]
+        self.assertEqual(len(utts), 1)
+        # the conversion must be the fully validating one: morphology is
+        # attached through chatter's alignments, which --skip-validation omits
+        self.assertEqual(len(utts[0]["alignments"]["mor"]["pairs"]), 2)
         self.assertEqual(proc.stats["recovered_invalid"], 1)
 
     def test_structural_error_is_not_recovered(self):
