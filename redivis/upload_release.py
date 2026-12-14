@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Upload the 2026.1 release candidate (pipeline/parquet_full/) to the
-datapages.childes-db Redivis dataset as the next version (v1.4).
+"""Upload a compacted full-run parquet directory to the datapages.childes-db
+Redivis dataset as the next version, and optionally release it.
 
-Differences from upload_redivis.py (the per-version MySQL staging uploader):
-- reads the full-run layout: <table>.parquet single files or <table>/part-*.parquet
-- creates the new token_morpheme table
-- synthesizes the admin table row (version "2026.1" + release date)
-- expected row counts come from parquet metadata, verified against Redivis
-  after release
+- reads <src>/<table>/part-*.parquet (from compact_parquet.py)
+- creates tables that do not exist yet, with descriptions
+- synthesizes the admin row (childes-db version + release date)
+- skips uploads that already completed, so an interrupted run resumes cheaply
+- after release, verifies Redivis row counts against the parquet metadata
 
-Usage: python3 upload_2026.py [--release] [--notes "..."]
-Reads REDIVIS_API_TOKEN from .secrets. DO NOT run --release without the
-identity report + team QA sign-off.
+Two-phase by design: run without --release to stage the draft, check it, then
+run again with --release after sign-off. Releases cannot be undone.
+
+Usage:
+  python3 redivis/upload_release.py --version 2026.2 --src pipeline/parquet_2026_2_compact
+  python3 redivis/upload_release.py --version 2026.2 --src ... --release --notes-file notes.txt
+Reads REDIVIS_API_TOKEN from .secrets.
 """
 
 import argparse
@@ -27,8 +30,7 @@ import pyarrow.dataset as pads
 import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SRC = Path(os.environ.get("CHILDES_2026_SRC",
-                          REPO_ROOT / "pipeline" / "parquet_compact"))
+SRC = None  # set in main() from --src
 
 with open(REPO_ROOT / ".secrets") as f:
     for line in f:
@@ -53,21 +55,6 @@ NEW_TABLE_DESCRIPTIONS = {
     ),
 }
 
-DEFAULT_NOTES = (
-    "childes-db 2026.1: full re-import of CHILDES and PhonBank from the "
-    "2026-07 TalkBank release via the new chatter-based pipeline "
-    "(langcog/childes-db pipeline/). +24% utterances and +28% tokens vs "
-    "2021.1 (~73 new corpora). New: token_morpheme table (UD morphology), "
-    "%gra dependency columns on token, utterance-level ort (romanization) "
-    "and spa (speech acts), PhonBank phonology, media timestamps. "
-    "Child identities are path-derived (TalkBank removed header names) and "
-    "incorporate Day (2026) participant corrections; numeric ids are "
-    "release-internal — use the TalkBank pid for cross-version linkage. "
-    "NOTE: num_morphemes/MLU-m are not comparable to earlier versions "
-    "(UD morphology re-annotation); MLU-w is comparable. 225 invalid CHAT "
-    "files (0.4%) were skipped; see langcog/childes-db issues."
-)
-
 
 def table_files(name):
     single = SRC / f"{name}.parquet"
@@ -79,26 +66,34 @@ def table_files(name):
     return []
 
 
-def make_admin_file():
+def make_admin_file(version):
     path = SRC / "admin.parquet"
     schema = pa.schema([
         pa.field("id", pa.int64()), pa.field("date", pa.date32()),
         pa.field("version", pa.string()),
     ])
     pq.write_table(pa.Table.from_pylist(
-        [{"id": 1, "date": datetime.date.today(), "version": "2026.1"}],
+        [{"id": 1, "date": datetime.date.today(), "version": version}],
         schema=schema), path, compression="zstd")
     return path
 
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--version", required=True,
+                    help="childes-db version string, e.g. 2026.2")
+    ap.add_argument("--src", required=True,
+                    help="compacted parquet directory")
     ap.add_argument("--release", action="store_true")
-    ap.add_argument("--notes", default=DEFAULT_NOTES)
+    ap.add_argument("--notes-file",
+                    help="release notes text file (required with --release)")
     args = ap.parse_args()
+    if args.release and not args.notes_file:
+        ap.error("--release requires --notes-file")
 
-    if not (SRC / "admin.parquet").exists():
-        make_admin_file()
+    global SRC
+    SRC = Path(args.src)
+    make_admin_file(args.version)
 
     expected = {}
     for t in TABLES:
@@ -146,7 +141,7 @@ def main():
         print("uploaded to draft next version (NOT released)")
         return
     print("releasing...")
-    ds.release(release_notes=args.notes)
+    ds.release(release_notes=Path(args.notes_file).read_text().strip())
     released = redivis.organization("datapages").dataset("childes-db")
     print(f"released as "
           f"{released.get().properties.get('version', {}).get('tag')}")

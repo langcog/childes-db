@@ -28,3 +28,5 @@ pipeline/parquet_proto/
 pipeline/child_identity_maps/
 .venv/
 pipeline/parquet_compact/
+pipeline/parquet_2026_2*/
+pipeline/child_identity_maps*/
