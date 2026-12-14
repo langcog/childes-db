@@ -53,6 +53,50 @@ log = logging.getLogger("chatter_parse")
 
 CHATTER_DEFAULT = os.path.expanduser("~/.local/bin/chatter")
 
+# Every 2026.x release is built with this chatter. Later versions changed the
+# CLI (0.32: `to-json` moved under `convert`), the JSON shape (0.35) and the
+# validation rules, so any other version must fail loudly, not parse quietly.
+CHATTER_VERSION = "0.3.6"
+
+# Validation errors confined to headers/tiers this pipeline does not read. A
+# file whose errors are ALL in this set is converted with --skip-validation
+# instead of being skipped (issue #70).
+#   E752        timing bullets without an @Media header (media links unused)
+#   E725-E728   %xmodsyl/%xphosyl/%xphoaln word counts vs %mod/%pho
+#   E735-E741   %xmodsyl/%xphosyl/%xphoaln syllabification/alignment content
+RECOVERABLE_CODES = frozenset(
+    ["E752", "E725", "E726", "E727", "E728", "E735", "E737", "E738", "E740",
+     "E741"])
+
+
+def check_chatter_version(chatter_bin):
+    """Raise unless chatter_bin is exactly CHATTER_VERSION."""
+    res = subprocess.run([chatter_bin, "--version"], capture_output=True,
+                         text=True)
+    found = (res.stdout or res.stderr).split()
+    if len(found) < 2 or found[1] != CHATTER_VERSION:
+        raise RuntimeError(
+            "chatter %s required, found %r at %s (never run `chatter update`; "
+            "v%s is on the TalkBank/chatter releases page)"
+            % (CHATTER_VERSION, " ".join(found[:2]), chatter_bin,
+               CHATTER_VERSION))
+
+
+def validation_codes(chatter_bin, path):
+    """Set of Error-severity codes `chatter validate` reports for one file."""
+    res = subprocess.run([chatter_bin, "validate", "--tui-mode", "disable",
+                          "--format", "json", path],
+                         capture_output=True, text=True)
+    codes = set()
+    for line in res.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        rec = json.loads(line)
+        if rec.get("type") == "file":
+            codes.update(e.get("code") for e in rec.get("errors") or []
+                         if e.get("severity", "Error") == "Error")
+    return codes
+
 # ---------------------------------------------------------------------------
 # lexical diversity: exact port of djangoapp/db/lexical_diversity.py,
 # operating on a list of gloss strings instead of Django Token objects.
@@ -580,6 +624,7 @@ class Processor:
         self.participants = {}     # lookup key -> row dict
         self.seen_pids = set()
         self.stats = {"files": 0, "skipped_pid": 0, "skipped_invalid": 0,
+                      "recovered_invalid": 0,
                       "skipped_crossbank": 0, "slot_mismatch": 0,
                       "mor_align_errors": 0, "utterances": 0, "tokens": 0,
                       "morphemes": 0, "identity_fallback": 0}
@@ -701,6 +746,16 @@ class Processor:
         res = subprocess.run([self.chatter_bin, "to-json", path],
                              capture_output=True, text=True)
         if res.returncode != 0:
+            codes = validation_codes(self.chatter_bin, path)
+            if codes and codes <= RECOVERABLE_CODES:
+                res = subprocess.run([self.chatter_bin, "to-json",
+                                      "--skip-validation", path],
+                                     capture_output=True, text=True)
+                if res.returncode == 0:
+                    self.stats["recovered_invalid"] += 1
+                    log.info("recovered %s (validation errors %s only)",
+                             path, ",".join(sorted(codes)))
+                    return json.loads(res.stdout)
             raise RuntimeError("chatter failed on %s: %s"
                                % (path, res.stderr[:500]))
         return json.loads(res.stdout)
@@ -1201,8 +1256,8 @@ def full_run(work_root, out_dir, report_tsv, jobs=8,
     t0 = time.time()
     done = 0
     totals = {"files": 0, "utterances": 0, "tokens": 0, "morphemes": 0,
-              "skipped_invalid": 0, "skipped_pid": 0,
-              "skipped_crossbank": 0, "slot_mismatch": 0}
+              "skipped_invalid": 0, "recovered_invalid": 0,
+              "skipped_pid": 0, "skipped_crossbank": 0, "slot_mismatch": 0}
     failures = []
     ctx = multiprocessing.get_context("spawn")
     with ctx.Pool(jobs) as pool:
@@ -1252,6 +1307,7 @@ def main(argv=None):
 
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [%(levelname)s] %(message)s")
+    check_chatter_version(args.chatter)
     if args.full_run:
         if not (args.work and args.report):
             ap.error("--full-run requires --work and --report")
