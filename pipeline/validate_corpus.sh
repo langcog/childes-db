@@ -3,6 +3,10 @@
 # Produces pipeline/validation/report.tsv: bank, collection/corpus, n .cha
 # files, valid count, invalid count.
 # Usage: bash pipeline/validate_corpus.sh
+# To see why the invalid files fail, by error code and corpus, run
+#   python pipeline/classify_invalid.py
+# (--try-fix also tests chatter's catalog fixes; it needs a chatter newer
+# than the pinned 0.3.6, which has no `fix` subcommand.)
 set -u
 cd "$(dirname "$0")/.."
 CHATTER="${CHATTER:-$HOME/.local/bin/chatter}"
