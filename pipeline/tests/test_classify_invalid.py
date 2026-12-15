@@ -6,7 +6,8 @@ Run from the repo root:
 The parsing/aggregation tests need only the standard library. The tests in
 ChatterIntegrationTest run the real `chatter` binary on three tiny
 hand-written fixtures and are skipped when chatter is not installed (set
-$CHATTER to its path if it is not at ~/.local/bin/chatter).
+$CHATTER to its path if it is not at ~/.local/bin/chatter). The --try-fix
+end-to-end test is also skipped when chatter has no `fix` subcommand (0.3.6).
 """
 
 import os
@@ -86,8 +87,15 @@ class ParseTest(unittest.TestCase):
 class FakeChatter:
     """Stands in for ci.Chatter with canned validate output."""
 
-    def __init__(self, text):
+    def __init__(self, text, fix=False):
         self.text = text
+        self.fix = fix
+
+    def supports_fix(self):
+        return self.fix
+
+    def try_fix(self, path):
+        raise AssertionError("try_fix called on a chatter without fix")
 
     def validate(self, path):
         files, summary = ci.parse_validate_json(self.text)
@@ -132,6 +140,21 @@ class AggregateTest(unittest.TestCase):
                       md)
         self.assertIn("| E258,E316 | 1 |", md)
 
+    def test_try_fix_without_fix_subcommand(self):
+        # chatter 0.3.6 has no `fix`: warn once, skip the step, keep going
+        with self.assertLogs("classify_invalid", "WARNING") as logs:
+            files, errors, corpora = ci.collect(
+                FakeChatter(VALIDATE_OUTPUT), [("childes", "X/Y", self.tmp)],
+                try_fix=True, fix_dir=os.path.join(self.tmp, "fixes"))
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual([f["catalog_fix"] for f in files],
+                         ["unsupported", "unsupported"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "fixes")))
+        md = ci.render_markdown(files, corpora, ci.summarize(files, errors),
+                                "chatter 0.3.6", {}, try_fix=True,
+                                fix_supported=False)
+        self.assertIn("Not tested: this chatter has no `fix` subcommand", md)
+
 
 def _read(path, mode="r"):
     with open(path, mode) as f:
@@ -143,12 +166,17 @@ def find_chatter():
     return path if (shutil.which(path) or os.path.exists(path)) else None
 
 
-@unittest.skipUnless(find_chatter(), "chatter binary not found")
+CHATTER = find_chatter()
+
+
+@unittest.skipUnless(CHATTER, "chatter binary not found")
 class ChatterIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.out = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.out)
 
+    @unittest.skipUnless(CHATTER and ci.Chatter(CHATTER).supports_fix(),
+                         "chatter has no `fix` subcommand (0.3.6)")
     def test_end_to_end_with_try_fix(self):
         before = {f: _read(os.path.join(MINI, f), "rb")
                   for f in os.listdir(MINI)}

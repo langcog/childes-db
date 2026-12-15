@@ -12,15 +12,18 @@ per-file diagnostics, and writes:
                       catalog fixes make the file valid
   invalid_errors.tsv  one row per diagnostic: file, line, column, code,
                       severity, message, and a normalized message template
-  invalid_summary.md  counts by error code, by corpus x code, by message
-                      template, and the list of catalog-fixable files; one
-                      section per corpus that can be pasted into an upstream
-                      report to TalkBank
+  invalid_summary.md  markdown tables: files and diagnostics by error code,
+                      a per-corpus table (files checked, invalid now, and
+                      the error codes with their file counts), code
+                      combinations, the most common message templates, and
+                      (with --try-fix) the list of catalog-fixable files
 
 --try-fix copies each invalid file to a temporary directory, runs
 `chatter fix --apply` on the copy, and re-validates it. Files that become
 valid get a unified diff under <out>/fixes/. The mirrored .cha files are
-never modified.
+never modified. `chatter fix` needs a newer chatter than the pinned 0.3.6;
+when the subcommand is missing the script logs a warning, skips the fix step
+and marks every file catalog_fix = "unsupported".
 
 Only the standard library is used, so this runs without the pipeline's
 pyarrow/scipy dependencies. Results depend on the chatter version (its rules
@@ -28,7 +31,7 @@ changed many times during 2026), so the version is recorded in the summary.
 
 Usage:
   python pipeline/classify_invalid.py --report pipeline/validation/report.tsv \
-      --work pipeline/work --out pipeline/validation --try-fix
+      --work pipeline/work --out pipeline/validation
   python pipeline/classify_invalid.py --out /tmp/leo pipeline/work/childes/German/Leo
 """
 
@@ -136,6 +139,7 @@ def read_report(report_tsv):
 class Chatter:
     def __init__(self, binary=CHATTER_DEFAULT):
         self.binary = binary
+        self._supports_fix = None
 
     def _run(self, *args):
         return subprocess.run([self.binary, *args], capture_output=True,
@@ -144,6 +148,13 @@ class Chatter:
     def version(self):
         res = self._run("--version")
         return res.stdout.strip() or res.stderr.strip()
+
+    def supports_fix(self):
+        """Whether this chatter has a `fix` subcommand (0.3.6 does not:
+        "unrecognized subcommand 'fix'", exit 2). Checked once."""
+        if self._supports_fix is None:
+            self._supports_fix = self._run("fix", "--help").returncode == 0
+        return self._supports_fix
 
     def code_names(self):
         res = self._run("checks", "list")
@@ -187,8 +198,14 @@ class Chatter:
 def collect(chatter, targets, try_fix=False, fix_dir=None):
     """Validate each (bank, corpus, corpus_dir) target.
 
-    Returns (file_rows, error_rows, corpus_rows)."""
+    Returns (file_rows, error_rows, corpus_rows). With try_fix on a chatter
+    that has no `fix` subcommand, the fix step is skipped and catalog_fix is
+    "unsupported"."""
     file_rows, error_rows, corpus_rows = [], [], []
+    fix_supported = try_fix and chatter.supports_fix()
+    if try_fix and not fix_supported:
+        log.warning("this chatter has no `fix` subcommand (it needs a newer "
+                    "chatter than 0.3.6); continuing without --try-fix")
     for bank, corpus, corpus_dir in targets:
         if not os.path.isdir(corpus_dir):
             log.warning("missing corpus directory %s, skipping", corpus_dir)
@@ -211,7 +228,9 @@ def collect(chatter, targets, try_fix=False, fix_dir=None):
             row = {"bank": bank, "corpus": corpus, "file": rel,
                    "status": rec["status"], "n_errors": len(errs),
                    "codes": ",".join(codes), "catalog_fix": ""}
-            if try_fix:
+            if try_fix and not fix_supported:
+                row["catalog_fix"] = "unsupported"
+            elif try_fix:
                 ok, diff, _left = chatter.try_fix(rec["file"])
                 row["catalog_fix"] = "valid" if ok else "no"
                 if ok and fix_dir:
@@ -281,7 +300,7 @@ def write_tsv(path, rows, fields):
 
 
 def render_markdown(file_rows, corpus_rows, summ, version, names,
-                    try_fix=False):
+                    try_fix=False, fix_supported=True):
     out = []
     n_inv = len(file_rows)
     out.append("# Invalid CHAT files by error type\n")
@@ -329,7 +348,12 @@ def render_markdown(file_rows, corpus_rows, summ, version, names,
             code, tpl.replace("|", "\\|"), summ["template_files"][(code, tpl)], n))
     out.append("")
 
-    if try_fix:
+    if try_fix and not fix_supported:
+        out.append("## Fixable with `chatter fix`\n")
+        out.append("Not tested: this chatter has no `fix` subcommand "
+                   "(--try-fix needs a newer chatter).")
+        out.append("")
+    elif try_fix:
         fixed = [r for r in file_rows if r["catalog_fix"] == "valid"]
         out.append("## Fixable with `chatter fix`\n")
         out.append("%d of %d invalid files become valid after `chatter fix "
@@ -396,7 +420,9 @@ def main(argv=None):
                "severity", "template", "message"])
     summ = summarize(file_rows, error_rows)
     md = render_markdown(file_rows, corpus_rows, summ, chatter.version(),
-                         chatter.code_names(), try_fix=args.try_fix)
+                         chatter.code_names(), try_fix=args.try_fix,
+                         fix_supported=(not args.try_fix
+                                        or chatter.supports_fix()))
     with open(os.path.join(args.out, "invalid_summary.md"), "w") as f:
         f.write(md)
     log.info("%d invalid files, %d diagnostics -> %s", len(file_rows),
