@@ -1,0 +1,1 @@
+childes-db: a tabular, versioned mirror of the CHILDES and PhonBank child-language transcripts from TalkBank (tokens, utterances, transcripts, participants, corpora, and derived tables). Each version of this dataset is one childes-db release. The data are licensed CC BY-NC-SA 4.0 under the TalkBank ground rules; see Usage for terms and required citations.
