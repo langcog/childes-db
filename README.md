@@ -127,3 +127,7 @@ mysql -u<mysql username> -p<mysql password>
 GRANT SELECT ON `childesdb`.* TO '<mysql read-only user>'@'%' IDENTIFIED BY '<mysql  password>'
 GRANT SHOW VIEW ON `childesdb`.* TO '<mysql user>'@'%' IDENTIFIED BY '<mysql  password>'
 ```
+
+# Data license and citation
+
+The transcripts come from [CHILDES and PhonBank](https://talkbank.org/childes/) and are licensed [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) under the [TalkBank ground rules](https://talkbank.org/0share/rules.html). That applies to the `childes-db` tables built from them, including derived tables such as word frequencies and speaker statistics. If you use the data, note the database version and cite the corpora you used, CHILDES (MacWhinney, 2000), and the `childes-db` paper (Sanchez, Meylan, et al., 2019), following the [TalkBank citation rules](https://talkbank.org/0share/citation.html).
